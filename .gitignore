@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Usage data and logs: never commit real data
+*.jsonl
+*.db
+*.db-journal
+*.sqlite
+*.log
+.medidor-ue/
+.claude/
+historico-*
+
+# Secrets
+.env
+.env.*
+*.key
+*.pem
+secrets*
+credentials*
+
+# Screenshots may show personal data
+*.png
+*.jpg
+*.jpeg
+*.gif
+
+# OS / editors
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
