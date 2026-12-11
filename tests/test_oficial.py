@@ -64,6 +64,69 @@ class Gravar(unittest.TestCase):
         self.assertEqual(oficial.gravar({'rate_limits': {'five_hour': {'used_percentage': 'muito'}}}, self.arquivo, T0), '')
         self.assertFalse(self.arquivo.exists())
 
+    def test_porcentagem_fora_de_0_a_100_e_recusada(self):
+        # Bug já visto no Claude Code: used_percentage trazia o horário de renovação (epoch) no lugar da porcentagem.
+        self.assertEqual(oficial.gravar(barra(RENOVA), self.arquivo, T0), '')
+        self.assertEqual(oficial.gravar(barra(-3), self.arquivo, T0), '')
+        self.assertFalse(self.arquivo.exists())
+        # semana estragada não derruba a leitura de 5 h, só fica sem semana
+        self.assertEqual(oficial.gravar(barra(30, sem=RENOVA), self.arquivo, T0), '5h 30%')
+        self.assertEqual([(l.h5, l.sem) for l in oficial.ler(self.arquivo)], [(30, None)])
+
+    def test_renovacao_que_varia_um_segundo_e_a_mesma_janela(self):
+        oficial.gravar(barra(20, renova=RENOVA), self.arquivo, T0)
+        oficial.gravar(barra(30, renova=RENOVA + 1), self.arquivo, T0 + timedelta(minutes=5))
+        oficial.gravar(barra(25, renova=RENOVA - 1), self.arquivo, T0 + timedelta(minutes=6))  # velha: não entra
+        lidas = oficial.ler(self.arquivo)
+        self.assertEqual([l.h5 for l in lidas], [20, 30])
+        self.assertEqual([i.pontos for i in oficial.cambio(lidas, [ev(2, 500)])], [10])  # as duas na mesma janela
+
+    def test_arquivo_antigo_com_renovacao_quebrada_em_segundos_e_agrupado_ao_ler(self):
+        with self.arquivo.open('w', encoding='utf-8') as f:
+            for minuto, h5, renova in ((0, 10, RENOVA), (30, 20, RENOVA + 1)):
+                f.write(json.dumps({'ts': (T0 + timedelta(minutes=minuto)).isoformat(), 'h5': h5, 'h5_renova': renova,
+                                    'sem': None, 'sem_renova': None, 'modelo': 'claude-opus-5-5'}) + '\n')
+        r = oficial.cambio(oficial.ler(self.arquivo), [ev(10, 500)])
+        self.assertEqual([i.pontos for i in r], [10])
+
+    def test_leitura_digitada_entra_como_manual(self):
+        h5_renova, sem_renova = T0 + timedelta(hours=3), T0 + timedelta(days=4)
+        self.assertTrue(oficial.registrar(35, 12, h5_renova, sem_renova, self.arquivo, T0))
+        self.assertTrue(oficial.registrar(48, None, h5_renova, sem_renova, self.arquivo, T0 + timedelta(minutes=40)))
+        lidas = oficial.ler(self.arquivo)
+        self.assertEqual([(l.h5, l.sem, l.modelo) for l in lidas], [(35, 12, 'manual'), (48, None, 'manual')])
+        self.assertEqual(lidas[0].h5_renova, h5_renova)
+        self.assertEqual(lidas[0].sem_renova, sem_renova)
+
+    def test_leitura_digitada_invalida_ou_menor_e_recusada(self):
+        h5_renova = T0 + timedelta(hours=3)
+        self.assertFalse(oficial.registrar(120, None, h5_renova, None, self.arquivo, T0))
+        self.assertFalse(oficial.registrar(-1, None, h5_renova, None, self.arquivo, T0))
+        self.assertFalse(oficial.registrar(30, None, None, None, self.arquivo, T0))  # sem janela aberta não dá para situar
+        self.assertFalse(self.arquivo.exists())
+        self.assertTrue(oficial.registrar(30, None, h5_renova, None, self.arquivo, T0))
+        self.assertFalse(oficial.registrar(25, None, h5_renova, None, self.arquivo, T0 + timedelta(minutes=5)))
+        self.assertEqual([l.h5 for l in oficial.ler(self.arquivo)], [30])
+
+    def test_digitada_e_barra_com_renovacoes_diferentes_sao_a_mesma_janela(self):
+        # O medidor calcula a janela pelo 1º uso deste PC (15:40); a oficial começou antes, no site (renova 15:00).
+        self.assertTrue(oficial.registrar(40, None, datetime.fromtimestamp(RENOVA, UTC) + timedelta(minutes=40), None,
+                                          self.arquivo, T0))
+        oficial.gravar(barra(46), self.arquivo, T0 + timedelta(minutes=30))
+        oficial.gravar(barra(44), self.arquivo, T0 + timedelta(minutes=31))  # velha: não entra
+        self.assertEqual([l.h5 for l in oficial.ler(self.arquivo)], [40, 46])
+        self.assertEqual([i.pontos for i in oficial.cambio(oficial.ler(self.arquivo), [ev(10, 600)])], [6])
+
+    def test_semana_digitada_sem_dia_de_renovacao_nao_e_gravada(self):
+        oficial.registrar(40, 20, T0 + timedelta(hours=3), None, self.arquivo, T0)
+        self.assertEqual([(l.h5, l.sem) for l in oficial.ler(self.arquivo)], [(40, None)])
+
+    def test_renovacao_absurda_no_arquivo_nao_derruba_a_leitura(self):
+        with self.arquivo.open('w', encoding='utf-8') as f:
+            f.write(json.dumps({'ts': T0.isoformat(), 'h5': 10, 'h5_renova': 1e20, 'sem': None, 'sem_renova': None}) + '\n')
+        oficial.gravar(barra(20), self.arquivo, T0 + timedelta(minutes=5))
+        self.assertEqual([(l.h5, l.h5_renova) for l in oficial.ler(self.arquivo)], [(10, None), (20, datetime.fromtimestamp(RENOVA, UTC))])
+
     def test_linha_estragada_no_arquivo_e_pulada(self):
         oficial.gravar(barra(5), self.arquivo, T0)
         with self.arquivo.open('a', encoding='utf-8') as f:
@@ -113,14 +176,38 @@ class Cambio(unittest.TestCase):
         leituras = self.leituras((0, 80)) + self.leituras((30, 5), renova=RENOVA + 5 * 3600)
         self.assertEqual(oficial.cambio(leituras, [ev(10, 500)]), [])
 
-    def test_resumo_por_semana_e_modelo_usa_a_mediana(self):
-        eventos = [ev(m, ue) for m, ue in ((5, 500), (25, 750), (45, 2500))]
-        r = oficial.cambio(self.leituras((0, 10), (20, 15), (40, 20), (60, 25)), eventos)
-        semanas = oficial.por_semana(r)
-        self.assertEqual(len(semanas), 1)
-        self.assertEqual(semanas[0].modelo, 'claude-opus-5-5')
-        self.assertAlmostEqual(semanas[0].por_ponto, 150)  # mediana de 100, 150 e 500
-        self.assertEqual(semanas[0].intervalos, 3)
+    def test_leituras_de_1_em_1_ponto_formam_um_intervalo(self):
+        # Com a barra rodando, a % sobe 1 ponto por leitura: os pontos se acumulam até dar 5 ou mais.
+        leituras = self.leituras(*[(5 * k, 20 + k) for k in range(11)])
+        r = oficial.cambio(leituras, [ev(12, 400), ev(37, 600)])
+        self.assertEqual([(i.pontos, i.inicio, i.fim) for i in r],
+                         [(5, T0, T0 + timedelta(minutes=25)), (5, T0 + timedelta(minutes=25), T0 + timedelta(minutes=50))])
+        self.assertEqual([round(i.por_ponto) for i in r], [80, 120])
+
+    def test_leitura_velha_intercalada_com_outra_janela_nao_entra(self):
+        velha = datetime.fromtimestamp(RENOVA - 5 * 3600, UTC)
+        leituras = (self.leituras((0, 30)) + [oficial.Leitura(T0 + timedelta(minutes=1), 90, velha, None, None, 'x')]
+                    + self.leituras((2, 25), (20, 40)))
+        r = oficial.cambio(leituras, [ev(10, 1000)])
+        self.assertEqual([(i.pontos, round(i.por_ponto)) for i in r], [(10, 100)])
+
+    def test_leitura_sem_renovacao_nao_quebra_o_intervalo(self):
+        w = datetime.fromtimestamp(RENOVA + 86400 * 4, UTC)
+        leituras = [oficial.Leitura(T0 + timedelta(minutes=m), 1, None, s, r, 'x') for m, s, r in ((0, 30, w), (30, 31, None), (60, 40, w))]
+        r = oficial.cambio(leituras, [ev(20, 2000)], janela='semana')
+        self.assertEqual([i.pontos for i in r], [10])
+
+    def test_intervalo_que_chega_a_100_nao_entra(self):
+        # Em 100% o medidor para de subir: o gasto depois disso não mexe nos pontos e a conta sairia inflada.
+        r = oficial.cambio(self.leituras((0, 90), (20, 100)), [ev(10, 5000)])
+        self.assertEqual(r, [])
+
+    def test_semana_tambem_tem_cambio(self):
+        sem_renova = datetime.fromtimestamp(RENOVA + 86400 * 4, UTC)
+        leituras = [oficial.Leitura(ts=T0 + timedelta(minutes=m), h5=1, h5_renova=None, sem=s, sem_renova=sem_renova,
+                                    modelo='claude-opus-5-5') for m, s in ((0, 10), (60, 16))]
+        r = oficial.cambio(leituras, [ev(30, 3000)], janela='semana')
+        self.assertEqual([(i.pontos, round(i.por_ponto)) for i in r], [(6, 500)])
 
 
 if __name__ == '__main__':

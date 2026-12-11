@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, tzinfo
 import statistics
 
 from .config import Config
+from .oficial import Intervalo
 from .nucleo import (Batida, Evento, Medida, Tendencia, blocos_5h, medir, referencia, renovacao_detectada, semana,
                      tendencia)
 
@@ -98,6 +99,54 @@ def por_semana(eventos: list[Evento], r: Resumo, n: int = 8) -> list[LinhaSemana
         bs = [m.ue for m in r.medidas if m.tipo == 'semana' and ini <= m.ts < fim]
         linhas.append(LinhaSemana(ini, sum(e.ue for e in eventos if ini <= e.ts < fim), len(b5),
                                   statistics.median(b5) if b5 else None, bs[-1] if bs else None))
+    return linhas
+
+
+@dataclass(frozen=True)
+class Faixa:
+    mediana: float
+    baixo: float   # 1º quartil
+    alto: float    # 3º quartil
+    n: int
+
+
+def faixa(valores: list[float]) -> Faixa | None:
+    """Mediana e faixa típica (quartis). Não existe conversão exata de UE para ponto: o mesmo gasto rende pontos
+    diferentes de janela para janela, então o tamanho do limite é mostrado como faixa, não como um número só."""
+    if not valores:
+        return None
+    if len(valores) == 1:
+        return Faixa(valores[0], valores[0], valores[0], 1)
+    baixo, mediana, alto = statistics.quantiles(valores, n=4, method='inclusive')
+    return Faixa(mediana, baixo, alto, len(valores))
+
+
+@dataclass(frozen=True)
+class LinhaLimite:
+    janela: str     # '5h' ou 'semana'
+    metodo: str     # 'avisos' (gasto até o aviso de limite) ou 'oficial' (gasto ÷ pontos da % oficial × 100)
+    modelo: str     # 'todos' nos avisos
+    faixa: Faixa
+    diverge: bool   # a faixa do oficial não encosta na dos avisos
+
+
+def tamanho_limites(medidas: list[Medida], intervalos_5h: list[Intervalo], intervalos_semana: list[Intervalo],
+                    agora: datetime, dias: int = 28) -> list[LinhaLimite]:
+    """Quanto vale 100% de cada limite pelos dois métodos, com as medições dos últimos `dias`."""
+    desde = agora - timedelta(days=dias)
+    linhas = []
+    for janela, intervalos in (('5h', intervalos_5h), ('semana', intervalos_semana)):
+        avisos = faixa([m.ue for m in medidas if m.tipo == janela and m.ts >= desde])
+        if avisos:
+            linhas.append(LinhaLimite(janela, 'avisos', 'todos', avisos, False))
+        por_modelo: dict[str, list[float]] = {}
+        for i in intervalos:
+            if i.fim >= desde:
+                por_modelo.setdefault(i.modelo, []).append(i.por_ponto * 100)
+        for modelo, valores in sorted(por_modelo.items()):
+            f = faixa(valores)
+            diverge = avisos is not None and (f.alto < avisos.baixo or f.baixo > avisos.alto)
+            linhas.append(LinhaLimite(janela, 'oficial', modelo, f, diverge))
     return linhas
 
 

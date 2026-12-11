@@ -143,6 +143,9 @@ class Janela(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         cfg = Config.carregar(Path(tmp.name) / 'c.json')
+        isolado = mock.patch.object(app.oficial, 'ARQUIVO', Path(tmp.name) / 'oficial.jsonl')  # nunca o arquivo real
+        isolado.start()
+        self.addCleanup(isolado.stop)
         with mock.patch.object(app, 'PASTA', Path(tmp.name)), mock.patch.object(app.Config, 'carregar', return_value=cfg):
             self.app = app.App(com_widget=False)
         self.addCleanup(self.fechar)
@@ -152,6 +155,8 @@ class Janela(unittest.TestCase):
         for i in raiz.tk.splitlist(raiz.tk.call('after', 'info')):
             raiz.after_cancel(i)
         self.app.sair()
+        if self.app.leitura:  # a leitura roda em outra thread e segura o historico.db: apagar a pasta antes falha no Windows
+            self.app.leitura.join(30)
 
     def test_primeira_aba_e_principal_e_nada_na_tela_diz_mercado(self):
         textos, fila = [self.app.raiz.title()], [self.app.raiz]

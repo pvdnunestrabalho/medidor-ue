@@ -8,10 +8,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from tkinter import messagebox, ttk
 
+from . import oficial
 from .config import Config
 from .grafico import Mercado
 from .nucleo import Leitor, agora, agregar, sessoes
-from .resumo import Barra, Resumo, fmt, por_semana, resumir
+from .resumo import Barra, LinhaLimite, Resumo, fmt, por_semana, resumir, tamanho_limites
 
 PASTA = Path.home() / '.claude' / 'projects'
 INTERVALO_MS = 20_000
@@ -25,6 +26,17 @@ VERDE, AMARELO, VERMELHO, AZUL = '#5fd38d', '#ffd166', '#ff6b6b', '#7fb2ff'
 
 
 CORES = {'verde': VERDE, 'amarelo': AMARELO, 'vermelho': VERMELHO, 'azul': AZUL}
+
+
+def pct_digitado(texto: str) -> float | None:
+    """'35', '35%' ou '35,5' viram número; vazio é None; fora de 0 a 100 ou ilegível dá ValueError."""
+    t = texto.strip().rstrip('%').strip().replace(',', '.')
+    if not t:
+        return None
+    v = float(t)
+    if not 0 <= v <= 100:
+        raise ValueError(texto)
+    return v
 
 
 def cor(pct: float | None) -> str:
@@ -59,6 +71,8 @@ class App:
         self.cfg = Config.carregar()
         self.leitor = Leitor(PASTA, historico=self.cfg.arquivo.with_name('historico.db'))
         self.eventos: list = []
+        self.linhas_limite: list[LinhaLimite] = []
+        self.leitura: threading.Thread | None = None  # a leitura em andamento, para quem precisa esperar o fim dela
         self.fila: queue.Queue = queue.Queue()
         self.lendo = False
 
@@ -177,6 +191,30 @@ class App:
             'aquele momento: esse é o tamanho do limite. O veredito compara a mediana dos últimos 7 dias com a das 3 '
             'semanas anteriores; diferença menor que 7% conta como estável.')).pack(anchor='w', pady=(8, 0))
 
+        ttk.Label(lim, style='Titulo.TLabel', text='Quanto vale 100% (últimas 4 semanas)').pack(anchor='w', pady=(12, 2))
+        cols_t = ('janela', 'metodo', 'modelo', 'mediana', 'faixa', 'n', 'aviso')
+        nomes_t = ('Limite', 'Método', 'Modelo', 'Mediana (UE)', 'Faixa típica (UE)', 'Medições', '')
+        self.tv_tam = ttk.Treeview(lim, columns=cols_t, show='headings', height=5)
+        for c, n in zip(cols_t, nomes_t):
+            self.tv_tam.heading(c, text=n)
+            self.tv_tam.column(c, width=110 if c != 'aviso' else 200, anchor='w' if c in ('janela', 'metodo', 'modelo', 'aviso') else 'e')
+        self.tv_tam.pack(fill='x')
+        dig = ttk.Frame(lim, style='Cartao.TFrame')
+        dig.pack(anchor='w', pady=(8, 0))
+        ttk.Label(dig, style='Fraco.TLabel', text='Digite o que aparece em Configurações > Uso:  5 h').pack(side='left')
+        self.ent_5h = ttk.Entry(dig, width=6)
+        self.ent_5h.pack(side='left', padx=4)
+        ttk.Label(dig, style='Fraco.TLabel', text='%   semana').pack(side='left')
+        self.ent_sem = ttk.Entry(dig, width=6)
+        self.ent_sem.pack(side='left', padx=4)
+        ttk.Label(dig, style='Fraco.TLabel', text='%').pack(side='left')
+        ttk.Button(dig, text='Gravar leitura', command=self.gravar_leitura).pack(side='left', padx=8)
+        ttk.Label(lim, style='Fraco.TLabel', wraplength=820, text=(
+            'Avisos: o gasto até cada aviso de limite. Oficial: o gasto entre duas leituras da % oficial dividido pelos '
+            'pontos que ela subiu, vezes 100 (leituras da barra de status ou digitadas aqui; precisa subir 5 pontos ou '
+            'mais). A faixa típica vai do 1º ao 3º quartil. "Métodos discordam" aparece quando as faixas não se encostam: '
+            'uso em outro aparelho ou no site também sobe a % oficial.')).pack(anchor='w', pady=(6, 0))
+
         f = ttk.Frame(abas, style='Cartao.TFrame')
         abas.add(f, text='Sessões')
         cols = ('inicio', 'projeto', 'modelos', 'ue', 'tokens', 'acoes', 'ue_acao', 'duracao')
@@ -208,11 +246,13 @@ class App:
         def trabalho():
             try:
                 eventos = self.leitor.atualizar()
-                self.fila.put(('ok', (eventos, *self.contas(eventos))))
+                r, agregados = self.contas(eventos)
+                self.fila.put(('ok', (eventos, r, agregados, self.limites(eventos, r))))
             except Exception as e:  # noqa: BLE001 - mostra o erro na tela em vez de matar a leitura
                 self.fila.put(('erro', e))
 
-        threading.Thread(target=trabalho, daemon=True).start()
+        self.leitura = threading.Thread(target=trabalho, daemon=True)
+        self.leitura.start()
 
     def contas(self, eventos) -> tuple[Resumo, dict[str, dict[str, float]]]:
         """A parte pesada da tela; crescem com o histórico, por isso rodam na thread da leitura."""
@@ -223,6 +263,13 @@ class App:
                 agregados[por][chave] = agregados[por].get(chave, 0.0) + v
         return resumir(eventos, self.leitor.batidas, agora(), self.cfg), agregados
 
+    @staticmethod
+    def limites(eventos, r: Resumo) -> list[LinhaLimite]:
+        """Tamanho de cada limite pelos dois métodos: gasto até o aviso e gasto ÷ pontos da % oficial."""
+        leituras = oficial.ler()
+        return tamanho_limites(r.medidas, oficial.cambio(leituras, eventos, '5h'),
+                               oficial.cambio(leituras, eventos, 'semana'), agora())
+
     def _receber(self):
         try:
             tipo, valor = self.fila.get_nowait()
@@ -232,7 +279,7 @@ class App:
         self.lendo = False
         try:
             if tipo == 'ok':
-                self.eventos, r, self.agregados = valor
+                self.eventos, r, self.agregados, self.linhas_limite = valor
                 self.mostrar(r)
             else:
                 self.erro(f'Erro ao ler os registros: {valor}')
@@ -273,6 +320,7 @@ class App:
 
         self._renovacao(r)
         self._limite(r)
+        self._tamanhos()
         self.mercado.atualizar(r.medidas, self.eventos, self.agregados.get('dia', {}))
         self.tv.delete(*self.tv.get_children())
         for s in [s for s in sessoes(self.eventos) if s.ue > 0][:300]:
@@ -344,6 +392,40 @@ class App:
                 f'{l.inicio.astimezone():%d/%m %H:%M}', fmt(l.ue), l.batidas_5h,
                 fmt(l.limite_5h) if l.limite_5h is not None else '-',
                 fmt(l.limite_semana) if l.limite_semana is not None else '-'))
+
+    def _tamanhos(self):
+        self.tv_tam.delete(*self.tv_tam.get_children())
+        for l in self.linhas_limite:
+            f = l.faixa
+            self.tv_tam.insert('', 'end', values=(
+                '5 horas' if l.janela == '5h' else 'Semana', 'Avisos' if l.metodo == 'avisos' else 'Oficial',
+                l.modelo.replace('claude-', ''), fmt(f.mediana), f'{fmt(f.baixo)} a {fmt(f.alto)}', f.n,
+                'Métodos discordam' if l.diverge else ''))
+
+    def gravar_leitura(self):
+        try:
+            h5, sem = pct_digitado(self.ent_5h.get()), pct_digitado(self.ent_sem.get())
+        except ValueError:
+            messagebox.showerror('Medidor UE', 'Digite porcentagens de 0 a 100, por exemplo 35 ou 35,5.')
+            return
+        if h5 is None:
+            messagebox.showerror('Medidor UE', 'Digite pelo menos a porcentagem da janela de 5 horas.')
+            return
+        r = resumir(self.eventos, self.leitor.batidas, agora(), self.cfg)
+        if r.janela.renova is None:
+            messagebox.showerror('Medidor UE', 'Nenhuma janela de 5 horas aberta agora: a leitura não teria a que se referir.')
+            return
+        try:
+            gravou = oficial.registrar(h5, sem, r.janela.renova, r.semana.renova, oficial.ARQUIVO, agora())
+        except OSError as e:
+            messagebox.showerror('Medidor UE', f'Não consegui gravar a leitura: {e}')
+            return
+        if not gravou:
+            messagebox.showinfo('Medidor UE', 'Leitura não gravada: é igual ou menor que a última desta janela.')
+            return
+        self.ent_5h.delete(0, 'end')
+        self.ent_sem.delete(0, 'end')
+        self.atualizar()
 
     def mudar_renovacao(self, _=None):
         d = self.cb_dia.get()

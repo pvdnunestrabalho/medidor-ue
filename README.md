@@ -51,9 +51,12 @@ that is the size of the limit. 100% on the bars is the median of the last 5 hits
 
 - The 5-hour window starts at the 10-minute mark of the first message.
 - The weekly window resets at the time taken from the weekly notice.
-- Official percentage (optional): `barra_status.py` can be set as Claude Code's `statusLine` command. It records the
-  official 5-hour and weekly percentages. Between two readings that rose at least 5 points, mostly on one model,
-  UE spent ÷ points = how much 1% is worth.
+- Official percentage (optional): `barra_status.py` can be set as Claude Code's `statusLine` command, or you can type
+  the percentages shown in Settings > Usage in the Limit tab. Between two readings of the same window that rose at
+  least 5 points (and stayed below 100%), mostly on one model, UE spent ÷ points = how much 1% is worth.
+- No exact conversion from UE to limit points exists: the same spend moves the meter by different amounts from window
+  to window. So each limit is shown as a median and a typical range (1st to 3rd quartile), by both methods side by side,
+  with a warning when they disagree.
 
 ## Install
 

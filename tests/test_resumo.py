@@ -65,5 +65,45 @@ class ResumoTeste(unittest.TestCase):
         self.assertEqual(fmt(0), '0')
 
 
+
+class TamanhoDoLimite(unittest.TestCase):
+    """Os dois métodos lado a lado: somar o gasto até o aviso de limite e dividir o gasto pelos pontos da % oficial."""
+    AGORA = datetime(2026, 12, 20, 12, tzinfo=UTC)
+
+    def medida(self, dia, ue, tipo='5h'):
+        from medidor.nucleo import Medida
+        return Medida(datetime(2026, 12, dia, 10, tzinfo=UTC), tipo, ue)
+
+    def intervalo(self, dia, ue_por_ponto, modelo='claude-opus-5-5', pontos=10):
+        from medidor.oficial import Intervalo
+        fim = datetime(2026, 12, dia, 10, tzinfo=UTC)
+        return Intervalo(inicio=fim, fim=fim, pontos=pontos, ue=ue_por_ponto * pontos, modelo=modelo)
+
+    def test_faixa_mostra_mediana_e_quartis(self):
+        from medidor.resumo import faixa
+        f = faixa([100, 200, 300, 400, 500])
+        self.assertEqual((f.mediana, f.baixo, f.alto, f.n), (300, 200, 400, 5))
+        um = faixa([250])
+        self.assertEqual((um.mediana, um.baixo, um.alto, um.n), (250, 250, 250, 1))
+        self.assertIsNone(faixa([]))
+
+    def test_cada_janela_tem_os_dois_metodos_e_o_oficial_separado_por_modelo(self):
+        from medidor.resumo import tamanho_limites
+        medidas = [self.medida(d, ue) for d, ue in ((10, 1800), (12, 2000), (14, 2200))] + [self.medida(15, 15000, 'semana')]
+        i5 = [self.intervalo(11, 20), self.intervalo(13, 21), self.intervalo(13, 9, 'claude-sonnet-5-5')]
+        linhas = tamanho_limites(medidas, i5, [], self.AGORA)
+        resumo = [(l.janela, l.metodo, l.modelo, l.faixa.mediana, l.faixa.n, l.diverge) for l in linhas]
+        self.assertEqual(resumo, [
+            ('5h', 'avisos', 'todos', 2000, 3, False),
+            ('5h', 'oficial', 'claude-opus-5-5', 2050, 2, False),   # 1% vale ~20,5 UE: 100% vale ~2.050
+            ('5h', 'oficial', 'claude-sonnet-5-5', 900, 1, True),   # fora da faixa dos avisos: os métodos discordam
+            ('semana', 'avisos', 'todos', 15000, 1, False)])
+
+    def test_medicao_velha_fica_de_fora_e_sem_dados_nao_ha_linha(self):
+        from medidor.resumo import tamanho_limites
+        self.assertEqual(tamanho_limites([self.medida(1, 9999)], [self.intervalo(1, 50)], [], self.AGORA, dias=7), [])
+        self.assertEqual(tamanho_limites([], [], [], self.AGORA), [])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -9,5 +9,13 @@ class AppTeste(unittest.TestCase):
         self.assertEqual([cor(None), cor(10), cor(70), cor(90)], ['azul', 'verde', 'amarelo', 'vermelho'])
 
 
+    def test_porcentagem_digitada_aceita_virgula_e_sinal_e_recusa_lixo(self):
+        from medidor.app import pct_digitado
+        self.assertEqual([pct_digitado(t) for t in ('35', ' 35% ', '35,5', '')], [35, 35, 35.5, None])
+        for ruim in ('abc', '120', '-4', '1e9'):
+            with self.subTest(ruim=ruim), self.assertRaises(ValueError):
+                pct_digitado(ruim)
+
+
 if __name__ == '__main__':
     unittest.main()
