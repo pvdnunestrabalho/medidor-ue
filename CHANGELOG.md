@@ -2,7 +2,7 @@
 
 All notable changes to this project are listed here. Dates are YYYY-MM-DD.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-11
 
 ### Added
 - Limit tab: "How much 100% is worth" table. Each limit (5 hours, week) is shown as a median and a typical range
