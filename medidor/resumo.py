@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, tzinfo
 
 import statistics
 
+from . import idioma
 from .config import Config
 from .oficial import Intervalo
 from .nucleo import (Batida, Evento, Medida, Tendencia, blocos_5h, medir, referencia, renovacao_detectada, semana,
@@ -151,7 +152,5 @@ def tamanho_limites(medidas: list[Medida], intervalos_5h: list[Intervalo], inter
 
 
 def fmt(v: float) -> str:
-    """27852.4 -> '27.852'; 3.14 -> '3,1' (padrão brasileiro)."""
-    if abs(v) >= 100 or v == int(v):
-        return f'{v:,.0f}'.replace(',', '.')
-    return f'{v:.1f}'.replace('.', ',')
+    """27852.4 -> '27.852'; 3.14 -> '3,1' em português (vírgula e ponto trocam em inglês)."""
+    return idioma.num(v)

@@ -35,6 +35,15 @@ class ConfigTeste(unittest.TestCase):
         c = Config.carregar(self.arq)
         self.assertEqual((c.renovacao, c.widget), (None, None))
 
+    def test_idioma_comeca_em_portugues_grava_e_recusa_lingua_desconhecida(self):
+        self.assertEqual(Config.carregar(self.arq).idioma, 'pt')
+        c = Config.carregar(self.arq)
+        c.idioma = 'en'
+        c.salvar()
+        self.assertEqual(Config.carregar(self.arq).idioma, 'en')
+        self.arq.write_text('{"idioma": "klingon"}', encoding='utf-8')
+        self.assertEqual(Config.carregar(self.arq).idioma, 'pt')
+
 
 if __name__ == '__main__':
     unittest.main()
