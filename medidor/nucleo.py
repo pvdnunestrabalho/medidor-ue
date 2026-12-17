@@ -385,6 +385,7 @@ def renovacao_detectada(batidas: list[Batida], tz: tzinfo | None = None) -> tupl
     return r.weekday(), r.hour
 
 
+ESTAVEL = 7  # variação menor que isso, em %, conta como estável
 MIN_BATIDAS = 2  # com uma batida de cada lado, uma janela fora da curva decidiria o veredito
 
 
@@ -404,7 +405,7 @@ class Tendencia:
         v = self.variacao
         if v is None or self.n_recente < MIN_BATIDAS or self.n_base < MIN_BATIDAS:
             return 'poucos dados'
-        return 'estável' if abs(v) < 7 else 'caiu' if v < 0 else 'subiu'
+        return 'estável' if abs(v) < ESTAVEL else 'caiu' if v < 0 else 'subiu'
 
 
 def tendencia(medidas: list[Medida], tipo: str, agora: datetime) -> Tendencia:

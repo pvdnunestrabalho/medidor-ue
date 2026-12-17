@@ -8,24 +8,18 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from tkinter import messagebox, ttk
 
-from . import oficial
+from . import idioma, oficial
+from .analise import Diagnostico, oficiais
 from .config import Config
-from .grafico import Mercado
-from .nucleo import Leitor, agora, agregar, sessoes
+from .grafico import (APAGADO, AMARELO, AZUL, CARTAO, DESCE, FONTE, FUNDO, GRADE, SOBE, TEXTO, PainelClaude, PainelEu,
+                      chip, cor_variacao, marcar, rotulo)
+from .idioma import tr
+from .nucleo import Leitor, Medida, agora, agregar, sessoes
 from .resumo import Barra, LinhaLimite, Resumo, fmt, por_semana, resumir, tamanho_limites
 
 PASTA = Path.home() / '.claude' / 'projects'
 INTERVALO_MS = 20_000
-DIAS = ['segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado', 'domingo']
-SEM_DIA = 'não sei (7 dias corridos)'
-AJUDA = ('As porcentagens são uma estimativa: contam só o Claude Code deste PC, sem as conversas do site claude.ai, que usam o '
-         'mesmo limite. 1 UE = US$ 0,01 de preço de API; reler cache pesa bem menos que escrever.')
-
-FUNDO, CARTAO, TEXTO, APAGADO = '#16181d', '#20232b', '#e6e6e6', '#8b909a'
-VERDE, AMARELO, VERMELHO, AZUL = '#5fd38d', '#ffd166', '#ff6b6b', '#7fb2ff'
-
-
-CORES = {'verde': VERDE, 'amarelo': AMARELO, 'vermelho': VERMELHO, 'azul': AZUL}
+CORES = {'verde': SOBE, 'amarelo': AMARELO, 'vermelho': DESCE, 'azul': AZUL}
 
 
 def pct_digitado(texto: str) -> float | None:
@@ -59,28 +53,66 @@ def falta(t: datetime | None) -> str:
     return (f'{d}d {h}h' if d else f'{h}h{s // 60:02d}')
 
 
-def texto_barra(b: Barra) -> str:
+def texto_barra(b: Barra, nome: str = '') -> str:
     if b.teto is None:
-        return f'{fmt(b.ue)} UE · ainda sem histórico para comparar'
-    nome = 'limite medido' if b.tipo == 'medido' else 'seu recorde; nenhuma batida ainda'
-    return f'{fmt(b.ue)} UE de {fmt(b.teto)} ({nome}) · ≈ {b.pct:.0f}%'
+        return tr('barra_sem', nome=nome, ue=fmt(b.ue)).lstrip(': ')
+    tipo = tr('teto_medido' if b.tipo == 'medido' else 'teto_recorde')
+    return tr('barra', nome=nome, ue=fmt(b.ue), teto=fmt(b.teto), tipo=tipo, pct=f'{b.pct:.0f}').lstrip(': ')
+
+
+class Explicacao(tk.Toplevel):
+    """A caixinha que um "?" abre. Fecha com Esc, com um clique ou quando perde o foco."""
+
+    def __init__(self, pai: tk.Widget, texto: str, ao_fechar):
+        super().__init__(pai)
+        self.texto = texto
+        self.overrideredirect(True)
+        self.attributes('-topmost', True)
+        self.configure(bg=AZUL, padx=1, pady=1)
+        caixa = tk.Frame(self, bg=GRADE, padx=12, pady=10)
+        caixa.pack()
+        rotulo(caixa, tr('aj_titulo'), AZUL, 9, True, bg=GRADE).pack(anchor='w')
+        corpo = rotulo(caixa, texto, TEXTO, 9, bg=GRADE, wraplength=330, justify='left')
+        corpo.pack(anchor='w', pady=(4, 0))
+        self.update_idletasks()
+        x = min(pai.winfo_rootx(), self.winfo_screenwidth() - self.winfo_reqwidth() - 8)
+        y = pai.winfo_rooty() + pai.winfo_height() + 4
+        if y + self.winfo_reqheight() > self.winfo_screenheight() - 48:
+            y = pai.winfo_rooty() - self.winfo_reqheight() - 4
+        self.geometry(f'+{max(x, 0)}+{max(y, 0)}')
+        self._ao_fechar = ao_fechar
+        for el in (self, caixa, corpo):
+            el.bind('<Button-1>', lambda e: self.fechar())
+        self.bind('<Escape>', lambda e: self.fechar())
+        self.bind('<FocusOut>', lambda e: self.fechar())
+        self.focus_force()
+
+    def fechar(self):
+        if self.winfo_exists():
+            self.destroy()
+        self._ao_fechar(self)
 
 
 class App:
     def __init__(self, com_widget: bool = True, so_widget: bool = False):
         self.cfg = Config.carregar()
+        idioma.definir(self.cfg.idioma)
         self.leitor = Leitor(PASTA, historico=self.cfg.arquivo.with_name('historico.db'))
         self.eventos: list = []
         self.linhas_limite: list[LinhaLimite] = []
+        self.oficiais: list[Medida] = []
+        self.agregados: dict[str, dict[str, float]] = {}
         self.leitura: threading.Thread | None = None  # a leitura em andamento, para quem precisa esperar o fim dela
         self.fila: queue.Queue = queue.Queue()
         self.lendo = False
+        self.explicacao: Explicacao | None = None
+        self._proxima: str | None = None  # a atualização automática agendada; só existe uma
+        self.estado = {'claude': ('5h', '1M'), 'eu': '3M', 'hist': 'dia', 'aba': 0}
 
         self.raiz = tk.Tk()
-        self.raiz.title('Medidor UE · uso do Claude')
         self.raiz.configure(bg=FUNDO)
-        self.raiz.geometry('900x640')
-        self.raiz.minsize(720, 580)
+        self.raiz.geometry('1200x680')
+        self.raiz.minsize(900, 600)
         self.raiz.protocol('WM_DELETE_WINDOW', self.fechar_janela)
         self._estilo()
         self._montar()
@@ -98,144 +130,269 @@ class App:
     def _estilo(self):
         s = ttk.Style(self.raiz)
         s.theme_use('clam')
-        s.configure('.', background=FUNDO, foreground=TEXTO, fieldbackground=CARTAO, font=('Segoe UI', 10))
+        s.configure('.', background=FUNDO, foreground=TEXTO, fieldbackground=CARTAO, font=(FONTE, 10))
         s.configure('Cartao.TFrame', background=CARTAO)
         s.configure('Cartao.TLabel', background=CARTAO, foreground=TEXTO)
-        s.configure('Fraco.TLabel', background=CARTAO, foreground=APAGADO, font=('Segoe UI', 9))
-        s.configure('Titulo.TLabel', background=CARTAO, foreground=TEXTO, font=('Segoe UI Semibold', 12))
-        s.configure('Grande.TLabel', background=FUNDO, foreground=TEXTO, font=('Segoe UI Semibold', 11))
-        s.configure('TNotebook', background=FUNDO, borderwidth=0, bordercolor=FUNDO, lightcolor=FUNDO, darkcolor=FUNDO)
-        s.configure('TNotebook.Tab', background=CARTAO, foreground=APAGADO, padding=(14, 6), bordercolor=FUNDO, lightcolor=CARTAO)
-        s.map('TNotebook.Tab', background=[('selected', '#2c303a')], foreground=[('selected', TEXTO)],
-              lightcolor=[('selected', '#2c303a')])
-        s.configure('Treeview', background=CARTAO, fieldbackground=CARTAO, foreground=TEXTO, rowheight=24, borderwidth=0)
-        s.configure('Treeview.Heading', background='#2c303a', foreground=TEXTO, relief='flat')
-        s.configure('TButton', background='#2c303a', foreground=TEXTO, borderwidth=0, padding=(10, 4))
-        s.map('TButton', background=[('active', '#3a3f4b')])
-        s.configure('TCombobox', arrowcolor=TEXTO, background='#2c303a')
-        s.map('TCombobox', fieldbackground=[('readonly', '#2c303a')], foreground=[('readonly', TEXTO)],
-              selectbackground=[('readonly', '#2c303a')], selectforeground=[('readonly', TEXTO)])
+        s.configure('Fraco.TLabel', background=CARTAO, foreground=APAGADO, font=(FONTE, 9))
+        s.configure('Titulo.TLabel', background=CARTAO, foreground=TEXTO, font=(FONTE + ' Semibold', 10))
+        s.configure('TNotebook', background=FUNDO, borderwidth=0, bordercolor=FUNDO, lightcolor=FUNDO, darkcolor=FUNDO,
+                    tabmargins=0)
+        s.configure('TNotebook.Tab', background=FUNDO, foreground=APAGADO, padding=(16, 6), bordercolor=FUNDO,
+                    lightcolor=FUNDO, font=(FONTE + ' Semibold', 9))
+        s.map('TNotebook.Tab', background=[('selected', CARTAO)], foreground=[('selected', TEXTO)],
+              lightcolor=[('selected', CARTAO)])
+        s.configure('Treeview', background=CARTAO, fieldbackground=CARTAO, foreground=TEXTO, rowheight=22, borderwidth=0)
+        s.configure('Treeview.Heading', background=GRADE, foreground=TEXTO, relief='flat')
+        s.configure('TButton', background=GRADE, foreground=TEXTO, borderwidth=0, padding=(10, 4))
+        s.map('TButton', background=[('active', '#2a3344')])
+        s.configure('TEntry', fieldbackground=GRADE, foreground=TEXTO, insertcolor=TEXTO)
+        s.configure('TCombobox', arrowcolor=TEXTO, background=GRADE)
+        s.map('TCombobox', fieldbackground=[('readonly', GRADE)], foreground=[('readonly', TEXTO)],
+              selectbackground=[('readonly', GRADE)], selectforeground=[('readonly', TEXTO)])
         self.raiz.option_add('*TCombobox*Listbox.background', CARTAO)
         self.raiz.option_add('*TCombobox*Listbox.foreground', TEXTO)
-        for nome, c in CORES.items():
-            s.configure(f'{nome}.Horizontal.TProgressbar', troughcolor='#2c303a', background=c, borderwidth=0, arrowsize=8,
-                        bordercolor=CARTAO, lightcolor=c, darkcolor=c)
 
-    def _cartao(self, pai, titulo):
-        f = ttk.Frame(pai, style='Cartao.TFrame', padding=12)
-        ttk.Label(f, text=titulo, style='Titulo.TLabel').pack(anchor='w')
-        barra = ttk.Progressbar(f, maximum=100, style='azul.Horizontal.TProgressbar')
-        barra.pack(fill='x', pady=(8, 4))
-        linha = ttk.Label(f, style='Cartao.TLabel')
-        linha.pack(anchor='w')
-        fraco = ttk.Label(f, style='Fraco.TLabel')
-        fraco.pack(anchor='w')
-        return f, barra, linha, fraco
+    def _ajuda(self, pai, chave: str) -> tk.Label:
+        el = tk.Label(pai, text='?', fg=AZUL, bg=pai.cget('bg'), font=(FONTE + ' Semibold', 8), padx=5,
+                      cursor='question_arrow', highlightthickness=1, highlightbackground=AZUL)
+        el.bind('<Button-1>', lambda e: self.abrir_ajuda(chave, el))
+        self.botoes_ajuda[chave] = el
+        return el
+
+    def abrir_ajuda(self, chave: str, botao: tk.Widget):
+        if self.explicacao is not None:
+            self.explicacao.fechar()
+        self.explicacao = Explicacao(botao, tr(f'aj_{chave}'), self._explicacao_fechada)
+
+    def _explicacao_fechada(self, janela):
+        if self.explicacao is janela:
+            self.explicacao = None
+
+    def _botao(self, pai, texto, comando) -> tk.Label:
+        b = tk.Label(pai, text=texto, fg=TEXTO, bg=GRADE, font=(FONTE, 9), padx=10, pady=3, cursor='hand2')
+        b.bind('<Button-1>', lambda e: comando())
+        return b
 
     def _montar(self):
-        topo = ttk.Frame(self.raiz, padding=(14, 12, 14, 4))
-        topo.pack(fill='x')
-        self.lbl_totais = ttk.Label(topo, style='Grande.TLabel', text='Lendo os registros…')
-        self.lbl_totais.pack(side='left')
-        ttk.Button(topo, text='Mini widget', command=self.alternar_widget).pack(side='right')
-        ttk.Button(topo, text='Atualizar', command=self.atualizar).pack(side='right', padx=6)
+        """Monta a tela inteira; a troca de idioma chama de novo, por isso guarda e restaura as escolhas."""
+        for el in self.raiz.winfo_children():
+            if not isinstance(el, tk.Toplevel):
+                el.destroy()
+        self.botoes_ajuda: dict[str, tk.Label] = {}
+        self.raiz.title(tr('titulo_janela'))
 
-        cards = ttk.Frame(self.raiz, padding=(14, 4))
-        cards.pack(fill='x')
-        cards.columnconfigure((0, 1), weight=1, uniform='c')
+        topo = tk.Frame(self.raiz, bg=FUNDO)
+        topo.pack(fill='x', padx=16, pady=(10, 6))
+        rotulo(topo, '◢ ' + tr('nome'), AZUL, 13, True, bg=FUNDO).pack(side='left')
+        self.lbl_status = rotulo(topo, tr('lendo'), APAGADO, 9, bg=FUNDO)
+        self.lbl_status.pack(side='left', padx=12)
+        idi = tk.Frame(topo, bg=FUNDO)
+        idi.pack(side='right')
+        for cod in ('pt', 'en'):
+            c = chip(idi, cod.upper(), lambda cod=cod: self.trocar_idioma(cod))
+            marcar(c, cod == idioma.atual())
+            c.pack(side='left', padx=1)
+        self._botao(topo, tr('widget'), self.alternar_widget).pack(side='right', padx=(4, 10))
+        self._botao(topo, tr('atualizar'), self.atualizar).pack(side='right', padx=4)
 
-        c1, self.bar5, self.lin5, self.fr5 = self._cartao(cards, 'Janela de 5 horas')
-        c1.grid(row=0, column=0, sticky='nsew', padx=(0, 6))
+        self._fita()
 
-        c2, self.barS, self.linS, self.frS = self._cartao(cards, 'Semana')
-        c2.grid(row=0, column=1, sticky='nsew', padx=(6, 0))
-        linha = ttk.Frame(c2, style='Cartao.TFrame')
-        linha.pack(anchor='w', pady=(8, 0), fill='x')
-        self.lbl_renova = ttk.Label(linha, text='Renova:', style='Fraco.TLabel')
+        self.ajuda = ttk.Label(self.raiz, style='Fraco.TLabel', padding=(16, 2, 16, 8), background=FUNDO, text=tr('rodape'))
+        self.ajuda.pack(side='bottom', fill='x')  # antes das abas: elas ficam com o que sobrar
+        self.ajuda.bind('<Configure>', lambda e: self.ajuda.configure(wraplength=e.width - 32))
+
+        self.abas = abas = ttk.Notebook(self.raiz)
+        abas.pack(fill='both', expand=True, padx=16, pady=(10, 4))
+        abas.add(self._painel(abas), text=tr('aba_painel'))
+        abas.add(self._limites(abas), text=tr('aba_limites'))
+        abas.add(self._sessoes(abas), text=tr('aba_sessoes'))
+        abas.add(self._historico(abas), text=tr('aba_historico'))
+        abas.select(self.estado['aba'])
+
+    def _fita(self):
+        fita = tk.Frame(self.raiz, bg=FUNDO)
+        fita.pack(fill='x', padx=16)
+        self.cotas = {}
+        for i, (chave, nome) in enumerate((('hoje', 'f_hoje'), ('5h', 'f_5h'), ('sem', 'f_sem'), ('um_pct', 'f_um'),
+                                           ('mes', 'f_mes'))):
+            f = tk.Frame(fita, bg=CARTAO, padx=12, pady=6, highlightthickness=1, highlightbackground=GRADE)
+            f.grid(row=0, column=i, sticky='nsew', padx=(0 if i == 0 else 6, 0))
+            fita.columnconfigure(i, weight=1, uniform='c')
+            cab = tk.Frame(f, bg=CARTAO)
+            cab.pack(fill='x')
+            rotulo(cab, tr(nome), APAGADO, 8, True).pack(side='left')
+            self._ajuda(cab, chave).pack(side='right')
+            valor = rotulo(f, '—', TEXTO, 15, True)
+            valor.pack(anchor='w')
+            barra = None
+            if chave in ('5h', 'sem'):
+                barra = tk.Canvas(f, height=5, bg=GRADE, highlightthickness=0)
+                barra.pack(fill='x', pady=(1, 3))
+                barra.bind('<Configure>', lambda e, b=barra: self._encher(b))
+            sub = rotulo(f, '', APAGADO, 8, True, anchor='w')
+            sub.pack(fill='x')
+            self.cotas[chave] = (valor, barra, sub)
+        self.frS = self.cotas['sem'][2]
+
+    def _encher(self, barra: tk.Canvas, pct: float | None = None, nome: str | None = None):
+        if pct is not None:
+            barra.pct, barra.cor = pct, nome
+        barra.delete('all')
+        w = barra.winfo_width()
+        barra.create_rectangle(0, 0, w * min(getattr(barra, 'pct', 0), 100) / 100, 5,
+                               fill=CORES[getattr(barra, 'cor', 'azul')], width=0)
+
+    def _painel(self, abas) -> tk.Frame:
+        f = tk.Frame(abas, bg=CARTAO)
+        graf = tk.Frame(f, bg=CARTAO)
+        graf.pack(fill='both', expand=True)
+        graf.columnconfigure((0, 1), weight=1, uniform='g')
+        graf.rowconfigure(0, weight=1)
+        self.eu = PainelEu(graf, self._ajuda)
+        self.eu.grid(row=0, column=0, sticky='nsew')
+        self.eu.periodo = self.estado['eu']
+        self.claude = PainelClaude(graf, self._ajuda)
+        self.claude.grid(row=0, column=1, sticky='nsew')
+        self.claude.ativo, self.claude.periodo = self.estado['claude']
+        self.claude.ao_trocar = lambda _ativo: self._mostrar_valor()
+
+        dg = tk.Frame(f, bg=CARTAO, padx=12, pady=8, highlightthickness=1, highlightbackground=GRADE)
+        dg.pack(fill='x', padx=10, pady=(0, 10))
+        cab = tk.Frame(dg, bg=CARTAO)
+        cab.pack(side='left', anchor='n', padx=(0, 10))
+        rotulo(cab, tr('diag'), APAGADO, 8, True).pack(side='left')
+        self._ajuda(cab, 'diag').pack(side='left', padx=6)
+        self.caixas_diag = {}
+        for chave, sinal in (('d_uso', '÷'), ('d_valor', '='), ('d_plano', None)):
+            b = tk.Frame(dg, bg=GRADE, padx=10, pady=3)
+            b.pack(side='left')
+            rotulo(b, tr(chave), APAGADO, 8, bg=GRADE).pack(anchor='w')
+            v = rotulo(b, '—', TEXTO, 12, True, bg=GRADE)
+            v.pack(anchor='w')
+            self.caixas_diag[chave] = v
+            if sinal:
+                rotulo(dg, sinal, APAGADO, 14, True).pack(side='left', padx=8)
+        self.lbl_diag = rotulo(dg, tr('dg_poucos'), TEXTO, 10, True, anchor='w', justify='left')
+        self.lbl_diag.pack(side='left', fill='x', expand=True, padx=12)
+        self.lbl_diag.bind('<Configure>', lambda e: self.lbl_diag.configure(wraplength=max(e.width - 4, 100)))
+        return f
+
+    def _limites(self, abas) -> ttk.Frame:
+        """Duas colunas: à esquerda o que foi medido por semana; à direita quanto vale 100% e a leitura digitada."""
+        lim = ttk.Frame(abas, style='Cartao.TFrame', padding=10)
+        lim.columnconfigure((0, 1), weight=1, uniform='l')
+        lim.rowconfigure(0, weight=1)
+        esq = ttk.Frame(lim, style='Cartao.TFrame')
+        esq.grid(row=0, column=0, sticky='nsew', padx=(0, 10))
+        dir_ = ttk.Frame(lim, style='Cartao.TFrame')
+        dir_.grid(row=0, column=1, sticky='nsew')
+
+        self.lbl_barra5 = ttk.Label(esq, style='Cartao.TLabel')
+        self.lbl_barra5.pack(anchor='w')
+        self.lbl_barraS = ttk.Label(esq, style='Cartao.TLabel')
+        self.lbl_barraS.pack(anchor='w')
+        linha = ttk.Frame(esq, style='Cartao.TFrame')
+        linha.pack(anchor='w', pady=(4, 6), fill='x')
+        self.lbl_renova = ttk.Label(linha, text=tr('renova'), style='Fraco.TLabel')
         self.lbl_renova.pack(side='left')
-        self.cb_dia = ttk.Combobox(linha, values=[SEM_DIA] + DIAS, width=22, state='readonly')
+        dias = [tr('sem_dia')] + tr('dias')
+        self.cb_dia = ttk.Combobox(linha, values=dias, width=24, state='readonly')
         self.cb_dia.pack(side='left', padx=4)
         self.cb_hora = ttk.Combobox(linha, values=[f'{h:02d}h' for h in range(24)], width=5, state='readonly')
         self.cb_hora.pack(side='left')
         r = self.cfg.renovacao
-        self.cb_dia.set(DIAS[r[0]] if r else SEM_DIA)
+        self.cb_dia.set(tr('dias')[r[0]] if r else tr('sem_dia'))
         self.cb_hora.set(f'{r[1]:02d}h' if r else '00h')
         self.cb_dia.bind('<<ComboboxSelected>>', self.mudar_renovacao)
         self.cb_hora.bind('<<ComboboxSelected>>', self.mudar_renovacao)
 
-        self.ajuda = ajuda = ttk.Label(self.raiz, style='Fraco.TLabel', padding=(14, 0, 14, 10), background=FUNDO, text=AJUDA)
-        ajuda.pack(side='bottom', fill='x')  # antes das abas: elas ficam com o que sobrar
-        ajuda.bind('<Configure>', lambda e: ajuda.configure(wraplength=e.width - 28))
-
-        abas = ttk.Notebook(self.raiz)
-        abas.pack(fill='both', expand=True, padx=14, pady=10)
-
-        self.mercado = Mercado(abas)
-        abas.add(self.mercado, text='Principal')
-
-        lim = ttk.Frame(abas, style='Cartao.TFrame', padding=10)
-        abas.add(lim, text='Limite')
-        self.lbl_tend5 = ttk.Label(lim, style='Titulo.TLabel')
-        self.lbl_tend5.pack(anchor='w')
-        self.lbl_tendS = ttk.Label(lim, style='Titulo.TLabel')
-        self.lbl_tendS.pack(anchor='w', pady=(2, 8))
+        self.lbl_tend5 = self._texto_longo(esq, '', 'Titulo.TLabel')
+        self.lbl_tendS = self._texto_longo(esq, '', 'Titulo.TLabel')
+        self._texto_longo(esq, tr('lim_explica'), pady=(4, 6)).pack_configure(side='bottom')
         cols_l = ('semana', 'ue', 'batidas', 'lim5', 'limS')
-        nomes_l = ('Semana', 'UE gasta', 'Batidas de 5h', 'Limite de 5h medido', 'Limite semanal medido')
-        self.tv_lim = ttk.Treeview(lim, columns=cols_l, show='headings', height=8)
-        for c, n in zip(cols_l, nomes_l):
-            self.tv_lim.heading(c, text=n)
-            self.tv_lim.column(c, width=150, anchor='w' if c == 'semana' else 'e')
-        self.tv_lim.pack(fill='both', expand=True)
-        ttk.Label(lim, style='Fraco.TLabel', wraplength=820, text=(
-            'Cada vez que você bate um limite, o Claude Code grava um aviso. O medidor soma o que foi gasto na janela até '
-            'aquele momento: esse é o tamanho do limite. O veredito compara a mediana dos últimos 7 dias com a das 3 '
-            'semanas anteriores; diferença menor que 7% conta como estável.')).pack(anchor='w', pady=(8, 0))
+        self.tv_lim = ttk.Treeview(esq, columns=cols_l, show='headings', height=4)
+        self._colunas(self.tv_lim, cols_l, tr('cols_semana'), ('semana',))
+        self.tv_lim.pack(fill='both', expand=True, pady=(6, 0))
 
-        ttk.Label(lim, style='Titulo.TLabel', text='Quanto vale 100% (últimas 4 semanas)').pack(anchor='w', pady=(12, 2))
+        ttk.Label(dir_, style='Titulo.TLabel', text=tr('tam_titulo')).pack(anchor='w', pady=(0, 4))
         cols_t = ('janela', 'metodo', 'modelo', 'mediana', 'faixa', 'n', 'aviso')
-        nomes_t = ('Limite', 'Método', 'Modelo', 'Mediana (UE)', 'Faixa típica (UE)', 'Medições', '')
-        self.tv_tam = ttk.Treeview(lim, columns=cols_t, show='headings', height=5)
-        for c, n in zip(cols_t, nomes_t):
-            self.tv_tam.heading(c, text=n)
-            self.tv_tam.column(c, width=110 if c != 'aviso' else 200, anchor='w' if c in ('janela', 'metodo', 'modelo', 'aviso') else 'e')
+        self.tv_tam = ttk.Treeview(dir_, columns=cols_t, show='headings', height=4)
+        self._colunas(self.tv_tam, cols_t, tr('cols_tam'), ('janela', 'metodo', 'modelo', 'aviso'))
         self.tv_tam.pack(fill='x')
-        dig = ttk.Frame(lim, style='Cartao.TFrame')
-        dig.pack(anchor='w', pady=(8, 0))
-        ttk.Label(dig, style='Fraco.TLabel', text='Digite o que aparece em Configurações > Uso:  5 h').pack(side='left')
+        ttk.Label(dir_, style='Fraco.TLabel', text=tr('digite')).pack(anchor='w', pady=(8, 2))
+        dig = ttk.Frame(dir_, style='Cartao.TFrame')
+        dig.pack(anchor='w')
         self.ent_5h = ttk.Entry(dig, width=6)
-        self.ent_5h.pack(side='left', padx=4)
-        ttk.Label(dig, style='Fraco.TLabel', text='%   semana').pack(side='left')
+        self.ent_5h.pack(side='left', padx=(0, 4))
+        ttk.Label(dig, style='Fraco.TLabel', text=tr('pct_semana')).pack(side='left')
         self.ent_sem = ttk.Entry(dig, width=6)
         self.ent_sem.pack(side='left', padx=4)
         ttk.Label(dig, style='Fraco.TLabel', text='%').pack(side='left')
-        ttk.Button(dig, text='Gravar leitura', command=self.gravar_leitura).pack(side='left', padx=8)
-        ttk.Label(lim, style='Fraco.TLabel', wraplength=820, text=(
-            'Avisos: o gasto até cada aviso de limite. Oficial: o gasto entre duas leituras da % oficial dividido pelos '
-            'pontos que ela subiu, vezes 100 (leituras da barra de status ou digitadas aqui; precisa subir 5 pontos ou '
-            'mais). A faixa típica vai do 1º ao 3º quartil. "Métodos discordam" aparece quando as faixas não se encostam: '
-            'uso em outro aparelho ou no site também sobe a % oficial.')).pack(anchor='w', pady=(6, 0))
+        ttk.Button(dig, text=tr('gravar'), command=self.gravar_leitura).pack(side='left', padx=8)
+        self._texto_longo(dir_, tr('tam_explica'), pady=(8, 0))
+        return lim
 
+    @staticmethod
+    def _colunas(tv: ttk.Treeview, cols, nomes, a_esquerda):
+        """Cada coluna larga o bastante para o título inteiro e uma data com hora: em inglês os títulos têm outro tamanho."""
+        from tkinter import font
+        medida = font.Font(family=FONTE, size=10)
+        for c, n in zip(cols, nomes):
+            larg = max(medida.measure(n), medida.measure('00/00 00:00')) + 18  # data e hora cabem também
+            tv.heading(c, text=n)
+            tv.column(c, width=larg, minwidth=larg,
+                      anchor='w' if c in a_esquerda else 'e')
+
+    @staticmethod
+    def _texto_longo(pai, texto, estilo='Fraco.TLabel', pady=(2, 0)) -> ttk.Label:
+        el = ttk.Label(pai, style=estilo, text=texto)
+        el.pack(anchor='w', fill='x', pady=pady)
+        el.bind('<Configure>', lambda e: el.configure(wraplength=max(e.width - 4, 200)))
+        return el
+
+    def _sessoes(self, abas) -> ttk.Frame:
         f = ttk.Frame(abas, style='Cartao.TFrame')
-        abas.add(f, text='Sessões')
         cols = ('inicio', 'projeto', 'modelos', 'ue', 'tokens', 'acoes', 'ue_acao', 'duracao')
-        nomes = ('Início', 'Projeto', 'Modelos', 'UE', 'Tokens', 'Ações', 'UE por ação', '1ª à última')
         larg = (120, 170, 170, 80, 90, 60, 90, 70)
         self.tv = ttk.Treeview(f, columns=cols, show='headings')
-        for c, n, w in zip(cols, nomes, larg):
+        for c, n, w in zip(cols, tr('cols_sessoes'), larg):
             self.tv.heading(c, text=n)
             self.tv.column(c, width=w, anchor='w' if c in ('inicio', 'projeto', 'modelos') else 'e')
         sb = ttk.Scrollbar(f, orient='vertical', command=self.tv.yview)
         self.tv.configure(yscrollcommand=sb.set)
         self.tv.pack(side='left', fill='both', expand=True)
         sb.pack(side='right', fill='y')
+        return f
 
-        self.graficos = {}
-        self.agregados: dict[str, dict[str, float]] = {}
-        for nome, por in (('Por dia (30 dias)', 'dia'), ('Por mês', 'mes'), ('Por ano', 'ano')):
-            cv = tk.Canvas(abas, bg=CARTAO, highlightthickness=0)
-            abas.add(cv, text=nome)
-            cv.bind('<Configure>', lambda e, p=por: self.desenhar(p))
-            self.graficos[por] = cv
+    def _historico(self, abas) -> tk.Frame:
+        f = tk.Frame(abas, bg=CARTAO, padx=10, pady=10)
+        botoes = tk.Frame(f, bg=CARTAO)
+        botoes.pack(anchor='e')
+        self.chips_hist = {}
+        for por, chave in (('dia', 'h_dia'), ('mes', 'h_mes'), ('ano', 'h_ano')):
+            self.chips_hist[por] = chip(botoes, tr(chave), lambda por=por: self.escolher_historico(por))
+            self.chips_hist[por].pack(side='left', padx=1)
+        self.cv_hist = tk.Canvas(f, bg=CARTAO, highlightthickness=0)
+        self.cv_hist.pack(fill='both', expand=True, pady=(6, 0))
+        self.cv_hist.bind('<Configure>', lambda e: self.desenhar())
+        return f
+
+    # ---------- idioma ----------
+    def trocar_idioma(self, lingua: str):
+        if self.explicacao is not None:
+            self.explicacao.fechar()
+        self.estado = {'claude': (self.claude.ativo, self.claude.periodo), 'eu': self.eu.periodo,
+                       'hist': self.estado['hist'], 'aba': self.abas.index('current')}
+        idioma.definir(lingua)
+        self.cfg.idioma = idioma.atual()
+        self.salvar()
+        self._montar()
+        if self.widget is not None:
+            self.widget.destroy()
+            self.widget = None
+            self.abrir_widget()
+        if not self.lendo:  # durante a leitura, os dados mudam na outra thread; o resultado dela redesenha tudo
+            self.mostrar()
 
     # ---------- dados ----------
     def atualizar(self):
@@ -247,7 +404,7 @@ class App:
             try:
                 eventos = self.leitor.atualizar()
                 r, agregados = self.contas(eventos)
-                self.fila.put(('ok', (eventos, r, agregados, self.limites(eventos, r))))
+                self.fila.put(('ok', (eventos, r, agregados, *self.limites(eventos, r))))
             except Exception as e:  # noqa: BLE001 - mostra o erro na tela em vez de matar a leitura
                 self.fila.put(('erro', e))
 
@@ -264,11 +421,12 @@ class App:
         return resumir(eventos, self.leitor.batidas, agora(), self.cfg), agregados
 
     @staticmethod
-    def limites(eventos, r: Resumo) -> list[LinhaLimite]:
-        """Tamanho de cada limite pelos dois métodos: gasto até o aviso e gasto ÷ pontos da % oficial."""
+    def limites(eventos, r: Resumo) -> tuple[list[LinhaLimite], list[Medida]]:
+        """Tamanho de cada limite pelos dois métodos (gasto até o aviso e gasto ÷ pontos da % oficial), e as leituras
+        oficiais como medições do limite inteiro, para o gráfico do valor de 1%."""
         leituras = oficial.ler()
-        return tamanho_limites(r.medidas, oficial.cambio(leituras, eventos, '5h'),
-                               oficial.cambio(leituras, eventos, 'semana'), agora())
+        c5, cs = oficial.cambio(leituras, eventos, '5h'), oficial.cambio(leituras, eventos, 'semana')
+        return tamanho_limites(r.medidas, c5, cs, agora()), oficiais(c5, '5h') + oficiais(cs, 'semana')
 
     def _receber(self):
         try:
@@ -279,65 +437,99 @@ class App:
         self.lendo = False
         try:
             if tipo == 'ok':
-                self.eventos, r, self.agregados, self.linhas_limite = valor
+                self.eventos, r, self.agregados, self.linhas_limite, self.oficiais = valor
                 self.mostrar(r)
             else:
-                self.erro(f'Erro ao ler os registros: {valor}')
+                self.erro(tr('erro_ler', e=valor))
         except Exception as e:  # noqa: BLE001 - com pythonw não há console: o erro vai para a tela
-            self.erro(f'Erro ao mostrar os dados: {e}')
+            self.erro(tr('erro_mostrar', e=e))
         finally:
-            self.raiz.after(INTERVALO_MS, self.atualizar)
+            if self._proxima:
+                self.raiz.after_cancel(self._proxima)
+            self._proxima = self.raiz.after(INTERVALO_MS, self.atualizar)
             self.raiz.after(300, self._receber)
 
     def erro(self, texto: str):
-        self.lbl_totais.config(text=texto, foreground=VERMELHO)
+        self.lbl_status.config(text=texto, fg=DESCE)
 
     def salvar(self) -> bool:
         try:
             self.cfg.salvar()
             return True
         except OSError as e:
-            messagebox.showerror('Medidor UE', f'Não consegui gravar a configuração: {e}')
+            messagebox.showerror('Medidor UE', tr('err_config', e=e))
             return False
 
     def mostrar(self, r: Resumo | None = None):
         if r is None or (not r.renovacao_auto and r.renovacao != self.cfg.renovacao):  # trocada durante a leitura
             r = resumir(self.eventos, self.leitor.batidas, agora(), self.cfg)
-        aviso = f'   ·   {sum(self.leitor.sem_preco.values())} pedidos de modelo sem preço (0 UE)' if self.leitor.sem_preco else ''
-        self.lbl_totais.config(foreground=TEXTO,
-                               text=f'Hoje {fmt(r.hoje)} UE   ·   Mês {fmt(r.mes)} UE   ·   Ano {fmt(r.ano)} UE{aviso}')
+        sem_preco = sum(self.leitor.sem_preco.values())
+        self.lbl_status.config(text=tr('sem_preco', n=sem_preco) if sem_preco else '', fg=AMARELO)
         falha = self.leitor.aviso
-        self.ajuda.config(text=f'{falha} {AJUDA}' if falha else AJUDA, foreground=AMARELO if falha else APAGADO)
+        self.ajuda.config(text=f'{falha} {tr("rodape")}' if falha else tr('rodape'), foreground=AMARELO if falha else APAGADO)
 
-        self._barra(self.bar5, r.janela)
-        self.lin5.config(text=texto_barra(r.janela))
-        self.fr5.config(text=(f'Renova às {hora(r.janela.renova)} (em {falta(r.janela.renova)})' if r.janela.renova
-                              else 'Nenhuma janela aberta: ela começa na sua próxima mensagem.'))
-        self._barra(self.barS, r.semana)
-        self.linS.config(text=texto_barra(r.semana))
-        self.frS.config(text=(f'Desde {r.semana_inicio.astimezone():%d/%m %H:%M} · renova em {falta(r.semana.renova)}'
-                              if r.semana.renova else 'Últimos 7 dias corridos. Informe o dia em que o limite renova.'))
+        self.eu.atualizar(self.agregados.get('dia', {}))
+        self.claude.atualizar(r.medidas, self.eventos, self.oficiais)
+        self._mostrar_fita(r)
+        self._mostrar_valor()
 
+        self.lbl_barra5.config(text=texto_barra(r.janela, tr('j5_nome')))
+        self.lbl_barraS.config(text=texto_barra(r.semana, tr('sem_nome')))
         self._renovacao(r)
         self._limite(r)
         self._tamanhos()
-        self.mercado.atualizar(r.medidas, self.eventos, self.agregados.get('dia', {}))
         self.tv.delete(*self.tv.get_children())
         for s in [s for s in sessoes(self.eventos) if s.ue > 0][:300]:
             mods = ', '.join(sorted(m.replace('claude-', '') for m in s.modelos if m and not m.startswith('<')))
             dur = s.fim - s.inicio
             self.tv.insert('', 'end', values=(
-                f'{s.inicio.astimezone():%d/%m %H:%M}', s.projeto, mods, fmt(s.ue), fmt(s.tokens), s.acoes,
-                fmt(s.ue / s.acoes) if s.acoes else '-', f'{int(dur.total_seconds() // 3600)}h{int(dur.total_seconds() % 3600 // 60):02d}'))
-        for por in self.graficos:
-            self.desenhar(por)
+                idioma.data(s.inicio, hora=True), s.projeto, mods, fmt(s.ue), fmt(s.tokens), s.acoes,
+                fmt(s.ue / s.acoes) if s.acoes else '-',
+                f'{int(dur.total_seconds() // 3600)}h{int(dur.total_seconds() % 3600 // 60):02d}'))
+        self.desenhar()
         self.mostrar_widget(r)
 
-    def _barra(self, barra: ttk.Progressbar, b: Barra):
-        barra.configure(style=f'{cor(b.pct)}.Horizontal.TProgressbar', value=min(b.pct or 0, 100))
+    def _mostrar_fita(self, r: Resumo):
+        valor, _, sub = self.cotas['hoje']
+        valor.config(text=fmt(r.hoje))
+        rec = self.eu.comparacao.recente
+        sub.config(text=tr('media7', v=fmt(rec)) if rec is not None else '', fg=APAGADO)
+        for chave, b in (('5h', r.janela), ('sem', r.semana)):
+            valor, barra, sub = self.cotas[chave]
+            valor.config(text=f'{b.pct:.0f}%' if b.pct is not None else tr('de_ue', v=fmt(b.ue)))
+            self._encher(barra, b.pct or 0, cor(b.pct))
+            if b.renova:
+                sub.config(text=tr('renova_em', t=falta(b.renova)), fg=CORES[cor(b.pct)])
+            else:
+                sub.config(text=tr('sem_janela'), fg=APAGADO)
+        valor, _, sub = self.cotas['mes']
+        valor.config(text=fmt(r.mes))
+        sub.config(text=tr('ano', v=fmt(r.ano)), fg=APAGADO)
 
-    def desenhar(self, por: str):
-        cv = self.graficos[por]
+    def _mostrar_valor(self):
+        """Cota do 1% e diagnóstico: dependem do limite escolhido no gráfico do Claude."""
+        v = self.claude.valor
+        valor, _, sub = self.cotas['um_pct']
+        valor.config(text=tr('de_ue', v=fmt(v.atual)) if v.atual is not None else '—')
+        lim = tr('limite_5h' if self.claude.ativo == '5h' else 'limite_sem')
+        var_valor = v.tendencia.variacao if v.tendencia.veredito != 'poucos dados' else None
+        if var_valor is None:
+            sub.config(text=f'{tr("poucos")} · {lim}', fg=APAGADO)
+        else:
+            sub.config(text=f'{idioma.variacao(var_valor)} · {lim}', fg=cor_variacao(var_valor, ruim_se_sobe=False))
+
+        d = Diagnostico(uso=self.eu.comparacao.variacao, valor=var_valor)
+        for chave, var, ruim_se_sobe in (('d_uso', d.uso, True), ('d_valor', d.valor, False), ('d_plano', d.plano, True)):
+            self.caixas_diag[chave].config(text=idioma.variacao(var) if var is not None else '—',
+                                           fg=cor_variacao(var, ruim_se_sobe))
+        chave = f'dg_{d.rumo}' + (f'_{d.causa}' if d.causa else '')
+        self.lbl_diag.config(text=tr(chave))
+
+    def desenhar(self):
+        por = self.estado['hist']
+        for p, c in self.chips_hist.items():
+            marcar(c, p == por)
+        cv = self.cv_hist
         cv.delete('all')
         dados = self.agregados.get(por, {})
         if por == 'dia':
@@ -345,7 +537,7 @@ class App:
             dados = {(hoje - timedelta(days=i)).isoformat(): dados.get((hoje - timedelta(days=i)).isoformat(), 0)
                      for i in range(29, -1, -1)}
         if not dados:
-            cv.create_text(20, 20, anchor='nw', fill=APAGADO, text='Sem dados ainda.')
+            cv.create_text(20, 20, anchor='nw', fill=APAGADO, text=tr('sem_dados'))
             return
         w, h = max(cv.winfo_width(), 200), max(cv.winfo_height(), 150)
         topo, base, esq = 30, h - 40, 20
@@ -358,12 +550,16 @@ class App:
             y = base - (base - topo) * v / maior
             cv.create_rectangle(x, y, x + larg, base, fill=AZUL, width=0)
             if n <= 12 or i % 3 == 0:
-                rot = k[8:] + '/' + k[5:7] if por == 'dia' else k
-                cv.create_text(x + larg / 2, base + 12, text=rot, fill=APAGADO, font=('Segoe UI', 8))
+                rot = idioma.data(datetime.fromisoformat(k).date()) if por == 'dia' else k
+                cv.create_text(x + larg / 2, base + 12, text=rot, fill=APAGADO, font=(FONTE, 8))
             if v and (n <= 12 or v == maior):
-                cv.create_text(x + larg / 2, y - 9, text=fmt(v), fill=TEXTO, font=('Segoe UI', 8))
-        cv.create_text(esq, 10, anchor='nw', fill=APAGADO, font=('Segoe UI', 9),
-                       text=f'Total: {fmt(sum(dados.values()))} UE · média {fmt(sum(dados.values()) / n)} UE')
+                cv.create_text(x + larg / 2, y - 9, text=fmt(v), fill=TEXTO, font=(FONTE, 8))
+        cv.create_text(esq, 10, anchor='nw', fill=APAGADO, font=(FONTE, 9),
+                       text=tr('total_media', t=fmt(sum(dados.values())), m=fmt(sum(dados.values()) / n)))
+
+    def escolher_historico(self, por: str):
+        self.estado['hist'] = por
+        self.desenhar()
 
     # ---------- ações ----------
     def _renovacao(self, r: Resumo):
@@ -372,24 +568,25 @@ class App:
         self.cb_dia.configure(state=estado)
         self.cb_hora.configure(state=estado)
         if auto:
-            self.cb_dia.set(DIAS[r.renovacao[0]])
+            self.cb_dia.set(tr('dias')[r.renovacao[0]])
             self.cb_hora.set(f'{r.renovacao[1]:02d}h')
-        self.lbl_renova.config(text='Renova (detectado):' if auto else 'Renova:')
+        self.lbl_renova.config(text=tr('renova_auto') if auto else tr('renova'))
 
     def _limite(self, r: Resumo):
-        for lbl, nome, t in ((self.lbl_tend5, 'Limite de 5h', r.tendencia_5h), (self.lbl_tendS, 'Limite semanal', r.tendencia_semana)):
+        for lbl, nome, t in ((self.lbl_tend5, tr('nome_5h'), r.tendencia_5h),
+                             (self.lbl_tendS, tr('nome_sem'), r.tendencia_semana)):
             if t.veredito == 'poucos dados':
-                falta_ = 'nos últimos 7 dias' if not t.n_recente else 'nas 3 semanas anteriores'
-                texto, c = f'{nome}: poucos dados para comparar (nenhuma batida {falta_})', APAGADO
+                falta_ = tr('falta_base' if t.n_recente else 'falta_recente')
+                texto, c = tr('lim_poucos', nome=nome, falta=falta_), APAGADO
             else:
-                texto = (f'{nome}: {t.veredito} ({t.variacao:+.0f}%) · agora {fmt(t.recente)} UE '
-                         f'({t.n_recente} batidas) contra {fmt(t.base)} UE antes ({t.n_base} batidas)')
-                c = VERMELHO if t.veredito == 'caiu' else VERDE
+                texto = tr('lim_titulo', nome=nome, veredito=tr('veredito')[t.veredito], v=f'{t.variacao:+.0f}%',
+                           a=fmt(t.recente), na=t.n_recente, b=fmt(t.base), nb=t.n_base)
+                c = DESCE if t.veredito == 'caiu' else SOBE
             lbl.config(text=texto, foreground=c)
         self.tv_lim.delete(*self.tv_lim.get_children())
         for l in por_semana(self.eventos, r):
             self.tv_lim.insert('', 'end', values=(
-                f'{l.inicio.astimezone():%d/%m %H:%M}', fmt(l.ue), l.batidas_5h,
+                idioma.data(l.inicio, hora=True), fmt(l.ue), l.batidas_5h,
                 fmt(l.limite_5h) if l.limite_5h is not None else '-',
                 fmt(l.limite_semana) if l.limite_semana is not None else '-'))
 
@@ -398,38 +595,39 @@ class App:
         for l in self.linhas_limite:
             f = l.faixa
             self.tv_tam.insert('', 'end', values=(
-                '5 horas' if l.janela == '5h' else 'Semana', 'Avisos' if l.metodo == 'avisos' else 'Oficial',
-                l.modelo.replace('claude-', ''), fmt(f.mediana), f'{fmt(f.baixo)} a {fmt(f.alto)}', f.n,
-                'Métodos discordam' if l.diverge else ''))
+                tr('j_5h' if l.janela == '5h' else 'j_sem'), tr('m_avisos' if l.metodo == 'avisos' else 'm_oficial'),
+                l.modelo.replace('claude-', ''), fmt(f.mediana), tr('faixa', a=fmt(f.baixo), b=fmt(f.alto)), f.n,
+                tr('discordam') if l.diverge else ''))
 
     def gravar_leitura(self):
         try:
             h5, sem = pct_digitado(self.ent_5h.get()), pct_digitado(self.ent_sem.get())
         except ValueError:
-            messagebox.showerror('Medidor UE', 'Digite porcentagens de 0 a 100, por exemplo 35 ou 35,5.')
+            messagebox.showerror('Medidor UE', tr('err_pct'))
             return
         if h5 is None:
-            messagebox.showerror('Medidor UE', 'Digite pelo menos a porcentagem da janela de 5 horas.')
+            messagebox.showerror('Medidor UE', tr('err_pct_5h'))
             return
         r = resumir(self.eventos, self.leitor.batidas, agora(), self.cfg)
         if r.janela.renova is None:
-            messagebox.showerror('Medidor UE', 'Nenhuma janela de 5 horas aberta agora: a leitura não teria a que se referir.')
+            messagebox.showerror('Medidor UE', tr('err_sem_janela'))
             return
         try:
             gravou = oficial.registrar(h5, sem, r.janela.renova, r.semana.renova, oficial.ARQUIVO, agora())
         except OSError as e:
-            messagebox.showerror('Medidor UE', f'Não consegui gravar a leitura: {e}')
+            messagebox.showerror('Medidor UE', tr('err_gravar_leitura', e=e))
             return
         if not gravou:
-            messagebox.showinfo('Medidor UE', 'Leitura não gravada: é igual ou menor que a última desta janela.')
+            messagebox.showinfo('Medidor UE', tr('leitura_igual'))
             return
         self.ent_5h.delete(0, 'end')
         self.ent_sem.delete(0, 'end')
         self.atualizar()
 
     def mudar_renovacao(self, _=None):
-        d = self.cb_dia.get()
-        self.cfg.renovacao = None if d == SEM_DIA else (DIAS.index(d), int(self.cb_hora.get()[:2]))
+        opcoes = [tr('sem_dia')] + tr('dias')
+        i = opcoes.index(self.cb_dia.get())
+        self.cfg.renovacao = None if i == 0 else (i - 1, int(self.cb_hora.get()[:2]))
         self.salvar()
         self.mostrar()
 
@@ -460,20 +658,20 @@ class App:
         x, y = self.cfg.widget or (w.winfo_screenwidth() - 300, 60)
         w.geometry(f'+{x}+{y}')
         self.w_linhas = []
-        for rot in ('5h', 'Sem'):
+        for rot in (tr('w_5h'), tr('w_sem')):
             f = tk.Frame(w, bg=FUNDO)
             f.pack(fill='x', pady=1)
-            tk.Label(f, text=rot, bg=FUNDO, fg=APAGADO, font=('Segoe UI', 9), width=4, anchor='w').pack(side='left')
-            cv = tk.Canvas(f, width=90, height=8, bg='#2c303a', highlightthickness=0)
+            tk.Label(f, text=rot, bg=FUNDO, fg=APAGADO, font=(FONTE, 9), width=4, anchor='w').pack(side='left')
+            cv = tk.Canvas(f, width=90, height=8, bg=GRADE, highlightthickness=0)
             cv.pack(side='left', padx=4)
-            lbl = tk.Label(f, text='…', bg=FUNDO, fg=TEXTO, font=('Segoe UI', 9), anchor='w')
+            lbl = tk.Label(f, text='…', bg=FUNDO, fg=TEXTO, font=(FONTE, 9), anchor='w')
             lbl.pack(side='left')
             self.w_linhas.append((cv, lbl))
         menu = tk.Menu(w, tearoff=0)
-        menu.add_command(label='Abrir painel', command=self.abrir_janela)
-        menu.add_command(label='Esconder widget', command=self.fechar_widget)
+        menu.add_command(label=tr('w_abrir'), command=self.abrir_janela)
+        menu.add_command(label=tr('w_esconder'), command=self.fechar_widget)
         menu.add_separator()
-        menu.add_command(label='Sair do Medidor', command=self.sair)
+        menu.add_command(label=tr('w_sair'), command=self.sair)
 
         def ligar(el):
             el.bind('<ButtonPress-1>', self._pegar)
