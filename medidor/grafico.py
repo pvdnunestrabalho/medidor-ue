@@ -293,17 +293,24 @@ class PainelClaude(Painel):
             texto += tr('pela_oficial')
         self.mostrar_veredito(texto, tom)
 
+    def _serie(self, chave: str) -> tuple[list[Medida], bool]:
+        """As batidas do limite; sem nenhuma, as leituras oficiais (o mesmo recuo do veredito). True = oficiais."""
+        if any(m.tipo == chave for m in self.medidas):
+            return self.medidas, False
+        return self.oficiais, True
+
     # ---------- desenho ----------
     def desenhar(self, w: int | None = None, h: int | None = None):
         now = agora()
         self._veredito(now)
         for chave, (titulo, preco, var, traco) in self.tickers.items():
-            c = cotacao(self.medidas, chave, now, PERIODOS[self.periodo])
+            serie, _ = self._serie(chave)
+            c = cotacao(serie, chave, now, PERIODOS[self.periodo])
             escolhido = chave == self.ativo
             titulo.configure(fg=TEXTO if escolhido else APAGADO)
             preco.configure(text=tr('de_ue', v=fmt(c.atual)) if c else '—', fg=TEXTO if escolhido else APAGADO)
-            if situacao(self.medidas, chave, now, self.periodo):
-                n = sum(x.tipo == chave for x in self.medidas)
+            if situacao(serie, chave, now, self.periodo):
+                n = sum(x.tipo == chave for x in serie)
                 var.configure(text=tr('sem_medicao') if not n else tr('uma_so') if n == 1
                               else tr('sem_medicao_em', p=idioma.periodo(self.periodo)), fg=APAGADO)
             elif not c.abertura:
@@ -318,14 +325,15 @@ class PainelClaude(Painel):
         self.cv.delete('all')
         self._pontos_tela = []
         w, h = w or max(self.cv.winfo_width(), 300), h or max(self.cv.winfo_height(), 120)
-        c = cotacao(self.medidas, self.ativo, now, PERIODOS[self.periodo])
+        serie, so_oficial = self._serie(self.ativo)
+        c = cotacao(serie, self.ativo, now, PERIODOS[self.periodo])
         if c is None:
             self.cv.create_text(w / 2, h / 2, fill=APAGADO, font=(FONTE, 10), justify='center', text=tr('sem_limite'))
             return
-        self._grafico(c, now, w, h)
+        self._grafico(c, now, w, h, serie, so_oficial)
         self._mira()
 
-    def _grafico(self, c: Cotacao, now: datetime, w: int, h: int):
+    def _grafico(self, c: Cotacao, now: datetime, w: int, h: int, serie: list[Medida], so_oficial: bool):
         cv = self.cv
         esq, dir_, cima, baixo = 12, 60, 26, 40
         base_valor = h - baixo
@@ -335,9 +343,10 @@ class PainelClaude(Painel):
             uso0 = self.eventos[0].ts
             ini = min(ini, max(uso0, now - duracao) if duracao else uso0)
         span = max((now - ini).total_seconds(), 1)
-        parado = situacao(self.medidas, self.ativo, now, self.periodo)
+        parado = situacao(serie, self.ativo, now, self.periodo)
         cor = TEXTO if parado else SOBE if c.variacao >= 0 else DESCE
-        ofic = [o for o in self.oficiais if o.tipo == self.ativo and ini <= o.ts <= now]
+        # só com oficiais, elas já são a linha: viram os pontos dela em vez de losangos soltos
+        ofic = [] if so_oficial else [o for o in self.oficiais if o.tipo == self.ativo and ini <= o.ts <= now]
 
         def x(t: datetime) -> float:
             return esq + (w - esq - dir_) * (t - ini).total_seconds() / span
@@ -373,8 +382,12 @@ class PainelClaude(Painel):
             cv.create_polygon(ox, oy - 5, ox + 5, oy, ox, oy + 5, ox - 5, oy, fill=ROXO, outline=CARTAO)
             self._pontos_tela.append((ox, oy, o.ts, o.ue))
         for p in c.pontos:
-            cv.create_oval(x(p.ts) - 3, y(p.ue) - 3, x(p.ts) + 3, y(p.ue) + 3, fill=cor, outline=CARTAO)
-            self._pontos_tela.append((x(p.ts), y(p.ue), p.ts, p.ue))
+            px, py = x(p.ts), y(p.ue)
+            if so_oficial:
+                cv.create_polygon(px, py - 5, px + 5, py, px, py + 5, px - 5, py, fill=ROXO, outline=CARTAO)
+            else:
+                cv.create_oval(px - 3, py - 3, px + 3, py + 3, fill=cor, outline=CARTAO)
+            self._pontos_tela.append((px, py, p.ts, p.ue))
 
         cv.create_text(esq, h - 26, anchor='w', fill=APAGADO, font=(FONTE, 8), text=tr('legenda'))
         longo = span > 7 * 86400

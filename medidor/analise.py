@@ -6,10 +6,9 @@ import math
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
-from .nucleo import Medida, Tendencia, tendencia
+from .nucleo import ESTAVEL, Medida, Tendencia, tendencia
 from .oficial import Intervalo
 
-ESTAVEL = 7       # variação menor que isso, em %, conta como estável (a mesma régua do limite)
 MIN_DIAS_BASE = 7
 
 

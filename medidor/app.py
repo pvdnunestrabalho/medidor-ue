@@ -19,8 +19,7 @@ from .resumo import Barra, LinhaLimite, Resumo, fmt, por_semana, resumir, tamanh
 
 PASTA = Path.home() / '.claude' / 'projects'
 INTERVALO_MS = 20_000
-VERDE, VERMELHO = SOBE, DESCE
-CORES = {'verde': VERDE, 'amarelo': AMARELO, 'vermelho': VERMELHO, 'azul': AZUL}
+CORES = {'verde': SOBE, 'amarelo': AMARELO, 'vermelho': DESCE, 'azul': AZUL}
 
 
 def pct_digitado(texto: str) -> float | None:
@@ -107,6 +106,7 @@ class App:
         self.fila: queue.Queue = queue.Queue()
         self.lendo = False
         self.explicacao: Explicacao | None = None
+        self._proxima: str | None = None  # a atualização automática agendada; só existe uma
         self.estado = {'claude': ('5h', '1M'), 'eu': '3M', 'hist': 'dia', 'aba': 0}
 
         self.raiz = tk.Tk()
@@ -254,7 +254,7 @@ class App:
         self.claude = PainelClaude(graf, self._ajuda)
         self.claude.grid(row=0, column=1, sticky='nsew')
         self.claude.ativo, self.claude.periodo = self.estado['claude']
-        self.claude.ao_trocar = lambda _: self._mostrar_valor()
+        self.claude.ao_trocar = lambda _ativo: self._mostrar_valor()
 
         dg = tk.Frame(f, bg=CARTAO, padx=12, pady=8, highlightthickness=1, highlightbackground=GRADE)
         dg.pack(fill='x', padx=10, pady=(0, 10))
@@ -391,7 +391,8 @@ class App:
             self.widget.destroy()
             self.widget = None
             self.abrir_widget()
-        self.mostrar()
+        if not self.lendo:  # durante a leitura, os dados mudam na outra thread; o resultado dela redesenha tudo
+            self.mostrar()
 
     # ---------- dados ----------
     def atualizar(self):
@@ -443,11 +444,13 @@ class App:
         except Exception as e:  # noqa: BLE001 - com pythonw não há console: o erro vai para a tela
             self.erro(tr('erro_mostrar', e=e))
         finally:
-            self.raiz.after(INTERVALO_MS, self.atualizar)
+            if self._proxima:
+                self.raiz.after_cancel(self._proxima)
+            self._proxima = self.raiz.after(INTERVALO_MS, self.atualizar)
             self.raiz.after(300, self._receber)
 
     def erro(self, texto: str):
-        self.lbl_status.config(text=texto, fg=VERMELHO)
+        self.lbl_status.config(text=texto, fg=DESCE)
 
     def salvar(self) -> bool:
         try:
@@ -578,7 +581,7 @@ class App:
             else:
                 texto = tr('lim_titulo', nome=nome, veredito=tr('veredito')[t.veredito], v=f'{t.variacao:+.0f}%',
                            a=fmt(t.recente), na=t.n_recente, b=fmt(t.base), nb=t.n_base)
-                c = VERMELHO if t.veredito == 'caiu' else VERDE
+                c = DESCE if t.veredito == 'caiu' else SOBE
             lbl.config(text=texto, foreground=c)
         self.tv_lim.delete(*self.tv_lim.get_children())
         for l in por_semana(self.eventos, r):

@@ -2,6 +2,21 @@
 
 All notable changes to this project are listed here. Dates are YYYY-MM-DD.
 
+## [Unreleased]
+
+### Added
+- Dashboard redesigned in a stock-market style: a ticker strip (UE today, 5-hour window, week, value of 1% of the
+  plan, UE this month) and two separate charts. "Me" shows UE per day with a 7-day average against the weeks before;
+  "Claude" shows how much UE fits in 1% of the chosen limit, from limit hits, with official readings as diamonds.
+- Diagnosis: % of the limit used = usage ÷ value of 1%. It says whether the plan is running out faster because of your
+  usage, because of the limit, or both.
+- "?" buttons that explain each concept.
+- English interface. The choice is saved in `config.json`.
+
+### Changed
+- The History tabs (day, month, year) are now one tab with buttons. The Limit tab uses two columns, so the typed
+  reading fits on a 1366×768 screen.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

@@ -3,10 +3,17 @@
 A small Windows app that shows how much you use Claude Code, measured in **UE** (*Unidade de Esforço*, "effort unit").
 It works 100% offline: no internet access, no API key, no login. It only reads the files Claude Code already keeps on your PC.
 
-The interface is in Portuguese (Brazil).
+The interface is in Portuguese (Brazil) or English: switch with the PT / EN buttons at the top.
 
 ## What it shows
 
+- A dashboard in a stock-market style, with two charts kept apart on purpose:
+  - **Me**: UE you spend per day, the 7-day average, and whether last week was above or below the weeks before.
+  - **Claude**: how much work (UE) fits in 1% of the limit, like a stock quote. If it falls, the same work uses more of
+    the plan.
+  - **Diagnosis**: % of the limit used = your usage ÷ value of 1%, so it says whether the plan runs out faster because
+    of you or because of the limit.
+  - A "?" next to each number explains it.
 - Your usage in the current 5-hour window and in the current week, as a share of the limit.
 - Sessions and totals per day, month and year.
 - A small always-on-top widget.
@@ -23,7 +30,7 @@ It writes only to `~/.medidor-ue/` on your PC:
 
 | File | What it holds |
 |---|---|
-| `config.json` | Window position and a fallback weekly reset time |
+| `config.json` | Window position, language and a fallback weekly reset time |
 | `historico.db` (+ hourly copy) | The counts already read, so usage is not lost when a conversation file is deleted |
 | `oficial.jsonl` | The official plan percentages captured by the status line script (optional) |
 

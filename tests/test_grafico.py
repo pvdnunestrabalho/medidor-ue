@@ -156,6 +156,21 @@ class Tela(unittest.TestCase):
         self.painel.atualizar([m(1, 1700), m(10, 1900)], self.painel.eventos, [Medida(m(9, 0).ts, 'semana', 5000)])
         self.assertFalse([i for i in self.painel.cv.find_all() if self.painel.cv.type(i) == 'polygon'])
 
+    def test_limite_estavel_mostra_um_sinal_de_porcento_so(self):
+        agora_ = AGORA
+        ms = [Medida(agora_ - timedelta(days=1, hours=i), '5h', 1000) for i in range(2)]
+        ms += [Medida(agora_ - timedelta(days=10 + i), '5h', 1010) for i in range(2)]
+        self.painel.atualizar(ms, self.painel.eventos, [])
+        self.assertNotIn('%%', self.painel.veredito.cget('text'))
+
+    def test_so_com_leituras_oficiais_o_grafico_usa_elas(self):
+        ofi = [Medida(m(d, 0).ts, '5h', v) for d, v in ((3, 2000), (8, 1800), (11, 1700))]
+        self.painel.atualizar([], self.painel.eventos, ofi)
+        cv = self.painel.cv
+        self.assertEqual(self.painel.tickers['5h'][1].cget('text'), '17 UE')
+        self.assertNotIn('Ainda não há', ' '.join(t for t, _ in textos(cv)))
+        self.assertEqual(len([i for i in cv.find_all() if cv.type(i) == 'polygon']), 3)
+
     def test_clicar_no_limite_troca_o_grafico_e_avisa(self):
         avisos = []
         self.painel.ao_trocar = avisos.append
@@ -211,6 +226,13 @@ class TelaEu(unittest.TestCase):
         _, preco, var = self.painel.cota
         self.assertEqual(preco.cget('text'), '50 UE')
         self.assertEqual(var.cget('text'), '▼ -50,0%')
+
+    def test_uso_estavel_mostra_um_sinal_de_porcento_so(self):
+        novembro = [Evento(datetime(2026, 11, d, 9).astimezone(), 's', 'p', 'm', 100, 10) for d in range(20, 31)]
+        self.usar(novembro + [ev(d, 9, 100) for d in range(1, 12)])
+        texto = self.painel.veredito.cget('text')
+        self.assertIn('estável', texto)
+        self.assertNotIn('%%', texto)
 
     def test_sem_uso_diz_isso(self):
         self.usar([])
@@ -357,6 +379,24 @@ class Janela(unittest.TestCase):
         janela.event_generate('<Escape>')
         self.app.raiz.update()
         self.assertIsNone(self.app.explicacao)
+
+    def test_atualizar_varias_vezes_deixa_uma_atualizacao_automatica_so(self):
+        self.app.fila.get(timeout=5)
+        self.app.lendo = False
+        for _ in range(3):
+            self.app.fila.put(('erro', 'x'))
+            self.app._receber()
+        raiz = self.app.raiz
+        pendentes = [i for i in raiz.tk.splitlist(raiz.tk.call('after', 'info'))
+                     if 'atualizar' in str(raiz.tk.call('after', 'info', i))]
+        self.assertEqual(len(pendentes), 1)
+
+    def test_trocar_idioma_durante_a_leitura_nao_le_os_dados_ao_mesmo_tempo(self):
+        self.addCleanup(idioma.definir, 'pt')
+        self.app.lendo = True
+        with mock.patch.object(self.app, 'mostrar') as mostrar:
+            self.app.trocar_idioma('en')
+        mostrar.assert_not_called()
 
     def test_diagnostico_sem_dados_diz_o_que_falta(self):
         self.app.mostrar(self.app.contas([])[0])
